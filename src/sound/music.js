@@ -1,4 +1,5 @@
 import { getMusicVolume, subscribeMusicVolume } from "./soundSettings.js";
+import { getAudioContext, getMusicGain, resumeAudio } from "./audioGraph.js";
 
 // Background music: four tracks played back-to-back, then looping the
 // playlist forever. A single persistent <audio> element (not one per track,
@@ -23,11 +24,20 @@ let playing = false;
 function getAudio() {
   if (!audio) {
     audio = new Audio();
-    audio.volume = getMusicVolume();
     audio.addEventListener("ended", playNextTrack);
-    subscribeMusicVolume(volume => {
-      audio.volume = volume;
-    });
+    // Volume goes through the shared music GainNode, not audio.volume (which
+    // iOS Safari ignores — see audioGraph.js). Once an element is routed via
+    // createMediaElementSource, its output only reaches the speakers through
+    // the graph. Falls back to audio.volume where Web Audio doesn't exist.
+    const context = getAudioContext();
+    if (context) {
+      context.createMediaElementSource(audio).connect(getMusicGain());
+    } else {
+      audio.volume = getMusicVolume();
+      subscribeMusicVolume(volume => {
+        audio.volume = volume;
+      });
+    }
   }
   return audio;
 }
@@ -77,6 +87,9 @@ export function startMusic() {
 // for an unrelated reason (the file hasn't loaded yet), so later gestures
 // need to keep getting a chance too, not just the first one.
 function resumeOnInteraction() {
+  // The music element is routed through the shared AudioContext, which must
+  // be running too or playback is silent — resume it in the same gesture.
+  resumeAudio();
   startMusic();
 }
 

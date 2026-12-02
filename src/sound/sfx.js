@@ -1,4 +1,5 @@
-import { getSfxVolume, subscribeSfxVolume } from "./soundSettings.js";
+import { getSfxVolume } from "./soundSettings.js";
+import { getAudioContext, getSfxGain, resumeAudio } from "./audioGraph.js";
 
 // One sound file per card/event, served statically from public/sounds/. Maps
 // the engine's sfxEvents keys (see engine.js) to filenames. mp3 (not the
@@ -16,25 +17,56 @@ const SOUND_FILES = {
   win: "Applause.mp3"
 };
 
-// Cache one base <audio> per sound; cloneNode() on every play so the same
-// sound can overlap with itself (e.g. a burst of "dealCard" plays).
-const audioCache = new Map();
+// Each sound is fetched and decoded once into an AudioBuffer, then played
+// through the shared sound-effects GainNode (audioGraph.js) — not via
+// <audio> elements with `.volume`, which iOS Safari ignores (the volume
+// slider and "Mute all" had no effect on iPhones). A fresh
+// AudioBufferSourceNode per play lets the same sound overlap with itself
+// (e.g. a burst of "dealCard" plays). Holds the in-flight Promise until the
+// decode lands, so concurrent requests share one fetch.
+const bufferCache = new Map();
 
-function getBaseAudio(key) {
-  if (!audioCache.has(key)) {
-    audioCache.set(key, new Audio(encodeURI(`/sounds/${SOUND_FILES[key]}`)));
+function loadBuffer(file) {
+  if (!bufferCache.has(file)) {
+    const context = getAudioContext();
+    if (!context) return null;
+    const pending = fetch(encodeURI(`/sounds/${file}`))
+      .then(res => res.arrayBuffer())
+      // Callback form, not just the returned Promise — older Safari only
+      // supports the callback signature of decodeAudioData.
+      .then(data => new Promise((resolve, reject) => context.decodeAudioData(data, resolve, reject)))
+      .then(buffer => {
+        bufferCache.set(file, buffer);
+        return buffer;
+      })
+      .catch(() => {
+        // Let a later play retry instead of caching the failure forever.
+        bufferCache.delete(file);
+        return null;
+      });
+    bufferCache.set(file, pending);
   }
-  return audioCache.get(key);
+  return bufferCache.get(file);
+}
+
+function startBuffer(file, { loop = false } = {}) {
+  const context = getAudioContext();
+  const buffer = loadBuffer(file);
+  // Still decoding (a cold first play right after load): skip rather than
+  // play late, out of sync with the action that triggered it.
+  if (!context || !(buffer instanceof AudioBuffer)) return null;
+  resumeAudio();
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.loop = loop;
+  source.connect(getSfxGain());
+  source.start();
+  return source;
 }
 
 export function playSfx(key) {
-  const volume = getSfxVolume();
-  if (!SOUND_FILES[key] || volume === 0) return;
-  const instance = getBaseAudio(key).cloneNode();
-  instance.volume = volume;
-  // Autoplay can be blocked before the user has interacted with the page at
-  // all — that's expected on first load, not an error worth surfacing.
-  instance.play().catch(() => {});
+  if (!SOUND_FILES[key] || getSfxVolume() === 0) return;
+  startBuffer(SOUND_FILES[key]);
 }
 
 // Plays a whole batch of events in order, staggered slightly so repeats
@@ -53,43 +85,26 @@ export function playSfxBatch(events, staggerMs = 150) {
 // stops to bracket exactly the countdown window: it loops if the clip is
 // shorter than the remaining count, and gets cut off immediately (even
 // mid-clip) the moment the countdown ends, whichever comes first.
-let clockAudio = null;
-
-function getClockAudio() {
-  if (!clockAudio) {
-    clockAudio = new Audio(encodeURI("/sounds/Clock.mp3"));
-    clockAudio.loop = true;
-  }
-  return clockAudio;
-}
+// Started even at volume 0: it plays through the same sound-effects GainNode
+// as everything else, so a live volume change mid-countdown (either way,
+// including up from 0) applies immediately.
+const CLOCK_FILE = "Clock.mp3";
+let clockSource = null;
 
 export function startClockTick() {
-  const volume = getSfxVolume();
-  if (volume === 0) return;
-  const audio = getClockAudio();
-  audio.volume = volume;
-  audio.currentTime = 0;
-  audio.play().catch(() => {});
+  stopClockTick();
+  clockSource = startBuffer(CLOCK_FILE, { loop: true });
 }
 
 export function stopClockTick() {
-  if (!clockAudio) return;
-  clockAudio.pause();
-  clockAudio.currentTime = 0;
-}
-
-// The clock tick is the one looping (not one-shot) sound, so a live volume
-// change needs to actively apply mid-countdown rather than just affecting
-// future plays — otherwise a drag to 0 would keep looping until the
-// countdown itself ends.
-subscribeSfxVolume(volume => {
-  if (!clockAudio) return;
-  if (volume === 0) {
-    stopClockTick();
-  } else {
-    clockAudio.volume = volume;
+  if (!clockSource) return;
+  try {
+    clockSource.stop();
+  } catch {
+    // Already stopped — nothing to do.
   }
-});
+  clockSource = null;
+}
 
 // Warms the browser's cache for every sound effect (and the clock tick) as
 // soon as the app loads, so the first real play of each doesn't have to wait
@@ -100,6 +115,6 @@ subscribeSfxVolume(volume => {
 // Deal Card clip, so a cold first play noticeably lags behind the action
 // that triggered it without this.
 export function preloadSfx() {
-  Object.keys(SOUND_FILES).forEach(getBaseAudio);
-  getClockAudio();
+  Object.values(SOUND_FILES).forEach(loadBuffer);
+  loadBuffer(CLOCK_FILE);
 }

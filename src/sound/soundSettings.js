@@ -2,7 +2,7 @@
 // game sound effects, read by music.js/sfx.js before playing and by
 // SoundSettings.jsx for its on-screen sliders. Plain module-level state with
 // a pub-sub subscribe, not React context — this mirrors sfx.js's own
-// module-level state (audioCache, clockAudio) rather than introducing a
+// module-level state (bufferCache, clockSource) rather than introducing a
 // different state-management pattern just for these settings, and lets
 // non-React code (music.js, sfx.js) read the current value synchronously
 // without needing to be inside the component tree.
